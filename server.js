@@ -40,8 +40,14 @@ function body(req){return new Promise((resolve,reject)=>{
 })}
 function send(res,status,data,headers={}){res.writeHead(status,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store',...headers});res.end(JSON.stringify(data))}
 const authOrigin=()=>process.env.AUTH_ORIGIN || (process.env.VERCEL?'https://tireseuamigo.vercel.app':`http://localhost:${process.env.PORT||3000}`);
-const googleClientId = process.env.GOOGLE_CLIENT_ID?.trim();
-const available = () => Boolean(googleClientId && process.env.GOOGLE_CLIENT_SECRET);
+// O ID público do botão só é válido na origem cadastrada no Google.
+const productionGoogleId = '449373423225-3bocck6jl5counmc286ermlrjbtsv2ui.apps.googleusercontent.com';
+const configuredGoogleId = process.env.GOOGLE_CLIENT_ID?.trim();
+const googleClientId = configuredGoogleId ?? (
+ process.env.VERCEL_ENV === 'production' && authOrigin() === 'https://tireseuamigo.vercel.app'
+  ? productionGoogleId : undefined
+);
+const available = () => Boolean(configuredGoogleId && process.env.GOOGLE_CLIENT_SECRET);
 const googleKeys = createRemoteJWKSet(new URL('https://www.googleapis.com/oauth2/v3/certs'));
 const secureCookie = process.env.VERCEL || process.env.SECURE_COOKIE === '1' ? '; Secure' : '';
 
