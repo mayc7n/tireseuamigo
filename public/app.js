@@ -19,7 +19,67 @@ async function copyInvite(link){if(navigator.clipboard&&window.isSecureContext){
 
 function layout(content){const hadFocus=app.contains(document.activeElement);app.innerHTML=`<div class="shell"><header class="header"><a class="brand" href="/" data-home><span class="brand-icon">${icon('mark')}</span><span>meu amigo<br>secreto</span></a><nav class="nav">${user?`<span class="muted">Olá, ${esc(user.name.split(' ')[0])}</span><button class="link" data-action="logout">Sair</button>`:`<button class="link" data-action="login">Entrar</button><button class="btn secondary" data-action="register">Criar conta</button>`}</nav></header>${content}</div>`;if(hadFocus){const heading=app.querySelector("main h1");if(heading){heading.setAttribute("tabindex","-1");heading.focus({preventScroll:true})}}}
 function home(){layout(`<main><section class="hero"><div><span class="eyebrow">Para celebrar quem está por perto</span><h1>Um encontro. Muitos segredos bons.</h1><p>Convide sua turma, combine os detalhes e deixe a surpresa com a gente.</p><div class="actions"><button class="btn" data-action="${user?'create':'register'}">Criar meu grupo ${icon('arrow')}</button><button class="btn secondary" data-action="${user?'dashboard':'login'}">${user?'Meus grupos':'Já tenho conta'}</button></div><p class="notice">Com três pessoas, a brincadeira já pode começar.</p></div><div class="hero-art" aria-hidden="true"><div class="orbit"></div><span class="spark s1">${icon('note')}</span><div class="envelope"><div class="seal">${icon('ribbon')}</div></div><span class="spark s2">${icon('mark')}</span></div></section><section class="steps"><div class="step"><span>01</span><div><strong>Crie seu encontro</strong><p>Escolha um nome, combine o valor e convide sua turma.</p></div></div><div class="step"><span>02</span><div><strong>Todo mundo participa</strong><p>Cada pessoa entra e conta um pouquinho dos seus desejos.</p></div></div><div class="step"><span>03</span><div><strong>A surpresa é sua</strong><p>Faça o sorteio e descubra seu amigo em particular.</p></div></div></section></main>`)}
-function auth(mode){let register=mode==='register';layout(`<main class="page" style="max-width:480px"><span class="eyebrow">Que bom ter você aqui</span><h1>${register?'Vamos começar?':'Bem-vindo de volta.'}</h1><p class="muted">${invite?'Entre ou crie sua conta para aceitar o convite.':'Seu próximo encontro começa com uma boa surpresa.'}</p><div class="panel">${providers.google?`<div class="social-logins">${providers.google?'<button class="btn social" data-action="oauth-google"><span class="provider-mark">G</span> Continuar com Google</button>':''}<div class="divider"><span>ou use seu e-mail</span></div></div>`:''}<form class="form" id="auth">${register?'<label>Seu nome<input name="name" autocomplete="name" required maxlength="80" placeholder="Como podemos chamar você?"></label>':''}<label>E-mail<input name="email" type="email" autocomplete="email" required placeholder="voce@exemplo.com"></label><label>Senha<input name="password" type="password" autocomplete="${register?'new-password':'current-password'}" required minlength="8" placeholder="Pelo menos 8 caracteres"></label><div class="error" role="alert"></div><button class="btn">${register?'Criar minha conta':'Entrar'}</button></form></div><button class="link" data-action="${register?'login':'register'}">${register?'Já tem uma conta? Entre':'Ainda não tem conta? Crie uma'}</button></main>`);document.querySelector('#auth').onsubmit=async e=>{e.preventDefault();const form=e.currentTarget;await submitOnce(form,async()=>{try{form.querySelector('.error').textContent='';await api(register?'register':'login',Object.fromEntries(new FormData(form)));[user,providers]=await Promise.all([api('me').then(x=>x.user),api('auth/providers')]);if(invite)await joinScreen();else await dashboard()}catch(err){form.querySelector('.error').textContent=err.message}})}}
+let googleSdk;
+function loadGoogle() {
+ if (!googleSdk) googleSdk = new Promise((resolve,reject) => {
+  const script = document.createElement('script');
+  script.src='https://accounts.google.com/gsi/client?hl=pt-BR';
+  script.async=true;
+  script.onload=()=>resolve(window.google.accounts.id);
+  script.onerror=()=>{googleSdk=null;script.remove();reject(new Error('Google indisponível.'))};
+  document.head.append(script);
+ });
+ return googleSdk;
+}
+function googleSection() {
+ if (!providers.google) return '';
+ const control = providers.googleClientId
+  ? '<div id="google-button" role="group" aria-label="Continuar com Google"></div>'
+  : '<button class="btn social" data-action="oauth-google">Continuar com Google</button>';
+ return `<div class="social-logins">${control}<div class="divider">ou use seu e-mail</div></div>`;
+}
+
+async function renderGoogleButton(slot) {
+ try {
+  const sdk = await loadGoogle();
+  if (!slot.isConnected) return;
+  const {nonce} = await api('auth/google/nonce',{});
+  if (!slot.isConnected) return;
+  sdk.initialize({
+   client_id:providers.googleClientId,
+   nonce,
+   auto_select:false,
+   callback:async ({credential})=>{
+    if (!slot.isConnected) return;
+    try {
+     await api('auth/google/credential',{credential});
+     // Reabrir a URL atual preserva o convite e carrega a nova sessão.
+     location.reload();
+    } catch (error) {
+     message(error.message);
+     if (slot.isConnected) await renderGoogleButton(slot);
+    }
+   }
+  });
+  sdk.renderButton(slot,{
+   type:'standard', theme:'outline', size:'large', text:'continue_with',
+   shape:'rectangular', locale:'pt-BR', width:Math.min(400,slot.clientWidth)
+  });
+ } catch {
+  if (slot.isConnected) {
+   slot.className='notice';
+   slot.textContent='O Google não carregou. Você pode entrar com e-mail ou tentar novamente.';
+   const retry=document.createElement('button');
+   retry.className='link';
+   retry.textContent='Tentar novamente';
+   retry.onclick=()=>{slot.replaceChildren();slot.className='';renderGoogleButton(slot)};
+   slot.append(retry);
+  }
+ }
+}
+function auth(mode){let register=mode==='register';layout(`<main class="page" style="max-width:480px"><span class="eyebrow">Que bom ter você aqui</span><h1>${register?'Vamos começar?':'Bem-vindo de volta.'}</h1><p class="muted">${invite?'Entre ou crie sua conta para aceitar o convite.':'Seu próximo encontro começa com uma boa surpresa.'}</p><div class="panel">${googleSection()}<form class="form" id="auth">${register?'<label>Seu nome<input name="name" autocomplete="name" required maxlength="80" placeholder="Como podemos chamar você?"></label>':''}<label>E-mail<input name="email" type="email" autocomplete="email" required placeholder="voce@exemplo.com"></label><label>Senha<input name="password" type="password" autocomplete="${register?'new-password':'current-password'}" required minlength="8" placeholder="Pelo menos 8 caracteres"></label><div class="error" role="alert"></div><button class="btn">${register?'Criar minha conta':'Entrar'}</button></form></div><button class="link" data-action="${register?'login':'register'}">${register?'Já tem uma conta? Entre':'Ainda não tem conta? Crie uma'}</button></main>`);const slot=document.getElementById('google-button');
+ if(slot) renderGoogleButton(slot);
+ document.querySelector('#auth').onsubmit=async e=>{e.preventDefault();const form=e.currentTarget;await submitOnce(form,async()=>{try{form.querySelector('.error').textContent='';await api(register?'register':'login',Object.fromEntries(new FormData(form)));[user,providers]=await Promise.all([api('me').then(x=>x.user),api('auth/providers')]);if(invite)await joinScreen();else await dashboard()}catch(err){form.querySelector('.error').textContent=err.message}})}}
 async function dashboard(){const {groups}=await api('groups');layout(`<main class="page"><div class="section-head"><div><span class="eyebrow">Seu cantinho</span><h1>Seus encontros.</h1><p class="muted">Boas surpresas começam com boas companhias.</p></div><button class="btn" data-action="create">${icon('plus')} Criar grupo</button></div><div class="list">${groups.length?groups.map(g=>`<button class="group-row" data-group="${g.id}"><span><strong>${esc(g.name)}</strong><small>${g.count} ${g.count===1?'pessoa':'pessoas'}${g.date?' · '+esc(g.date.split('-').reverse().join('/')):''}</small></span><span class="pill">${g.state==='open'?'Preparando':'Sorteado'}</span></button>`).join(''):'<div class="panel empty">Seu primeiro encontro começa aqui. Crie um grupo ou aceite o convite de alguém.</div>'}</div></main>`)}
 function create(){layout(`<main class="page" style="max-width:620px"><button class="link back" data-action="dashboard">${icon('back')} Meus grupos</button><h1>Vamos reunir a turma?</h1><p class="muted">Comece com o essencial. Depois é só convidar.</p><div class="panel"><form class="form" id="create"><label>Nome do grupo<input name="name" required maxlength="100" value="${esc(createDraft.name||'')}" placeholder="Ex.: Família reunida"></label><label>Data do encontro <span class="muted">Opcional</span><input type="date" name="date" value="${esc(createDraft.date||'')}"></label><label>Local ou instruções <span class="muted">Opcional</span><input name="place" maxlength="200" value="${esc(createDraft.place||'')}" placeholder="Ex.: Na casa da vovó"></label><label>Valor combinado <span class="muted">Opcional</span><input name="budget" maxlength="100" value="${esc(createDraft.budget||'')}" placeholder="Ex.: Até R$ 100, incluindo frete"></label><label>Algum combinado? <span class="muted">Opcional</span><textarea name="rules" maxlength="500" placeholder="Ex.: Vamos trocar os presentes depois do almoço.">${esc(createDraft.rules||'')}</textarea></label><div class="error" role="alert"></div><button class="btn">Criar grupo</button></form></div></main>`);document.querySelector('#create').addEventListener('input',e=>{createDraft[e.target.name]=e.target.value});let createdGroupId=null;document.querySelector('#create').onsubmit=async e=>{e.preventDefault();const form=e.currentTarget;await submitOnce(form,async()=>{try{form.querySelector('.error').textContent='';if(createdGroupId===null){const r=await api('groups',Object.fromEntries(new FormData(form)));createdGroupId=r.id;createDraft={};form.querySelectorAll('input,textarea').forEach(field=>{field.disabled=true})}await group(createdGroupId)}catch(err){form.querySelector('.error').textContent=createdGroupId===null?err.message:'O grupo foi criado, mas não foi possível abri-lo. Tente novamente ou volte à lista de grupos.'}});if(createdGroupId!==null&&form.isConnected)form.querySelector('button').textContent='Abrir grupo criado'}}
 async function joinScreen(){

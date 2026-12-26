@@ -3,6 +3,7 @@ import { createClient } from '@libsql/client';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import * as oidc from 'openid-client';
+import { createRemoteJWKSet, jwtVerify } from 'jose';
 import { randomBytes, randomInt, scrypt, timingSafeEqual, createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { promisify } from 'node:util';
@@ -39,7 +40,74 @@ function body(req){return new Promise((resolve,reject)=>{
 })}
 function send(res,status,data,headers={}){res.writeHead(status,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store',...headers});res.end(JSON.stringify(data))}
 const authOrigin=()=>process.env.AUTH_ORIGIN || (process.env.VERCEL?'https://tireseuamigo.vercel.app':`http://localhost:${process.env.PORT||3000}`);
-const available=()=>Boolean(process.env.GOOGLE_CLIENT_ID&&process.env.GOOGLE_CLIENT_SECRET);
+const googleClientId = process.env.GOOGLE_CLIENT_ID?.trim();
+const available = () => Boolean(googleClientId && process.env.GOOGLE_CLIENT_SECRET);
+const googleKeys = createRemoteJWKSet(new URL('https://www.googleapis.com/oauth2/v3/certs'));
+const secureCookie = process.env.VERCEL || process.env.SECURE_COOKIE === '1' ? '; Secure' : '';
+
+async function googleSession(claims, nonce) {
+ if (!claims.sub || typeof claims.sub !== 'string') fail(401, 'Não foi possível identificar sua conta.');
+ const tx = await db.transaction('write');
+ try {
+  if (nonce) {
+   const consumed = await query(tx,
+    "DELETE FROM oauth_attempts WHERE state=? AND provider='google-popup' AND expires>? RETURNING state",
+    nonce, Date.now());
+   if (!consumed.rows.length) fail(401, 'O login expirou. Abra a tela de entrada novamente.');
+  }
+  const identity = await query(tx, "SELECT user_id FROM identities WHERE provider='google' AND subject=?", claims.sub);
+  let id = identity.rows[0]?.user_id;
+  if (!id) {
+   // O identificador do Google é independente das contas de senha.
+   const display = text(claims.name, 80) || 'Participante';
+   const created = await query(tx, 'INSERT INTO users(name,email,password) VALUES(?,?,?)',
+    display, 'social-' + token() + '@accounts.invalid', 'social-only');
+   id = Number(created.lastInsertRowid);
+   await query(tx, "INSERT INTO identities(provider,subject,user_id) VALUES('google',?,?)", claims.sub, id);
+  }
+  const sessionToken = token();
+  await query(tx, 'INSERT INTO sessions VALUES(?,?,?)', sessionToken, id, Date.now()+30*86400000);
+  await tx.commit();
+  return `session=${sessionToken}; HttpOnly; SameSite=Strict; Path=/; Max-Age=2592000${secureCookie}`;
+ } catch (error) {
+  if (!tx.closed) await tx.rollback();
+  throw error;
+ } finally { tx.close(); }
+}
+
+async function handleGooglePopup(req, res, path) {
+ if (!googleClientId) fail(503, 'O login com Google ainda não está configurado.');
+ if (req.method !== 'POST' || req.headers.origin !== new URL(authOrigin()).origin ||
+     req.headers['content-type']?.split(';')[0] !== 'application/json') {
+  fail(403, 'Abra o login no próprio aplicativo.');
+ }
+ const data = await body(req);
+ const cookieOptions = 'HttpOnly; SameSite=Strict; Path=/api/auth/google/' + secureCookie;
+ if (path.endsWith('/nonce')) {
+  const nonce = token();
+  await db.batch([
+   {sql:'DELETE FROM oauth_attempts WHERE expires<=?',args:[Date.now()]},
+   {sql:"INSERT INTO oauth_attempts(state,provider,nonce,expires) VALUES(?,'google-popup',?,?)",
+    args:[nonce,nonce,Date.now()+900000]}
+  ], 'write');
+  return send(res,200,{nonce},{'Set-Cookie':`google_nonce=${nonce}; Max-Age=900; ${cookieOptions}`});
+ }
+ const nonce = cookie(req).google_nonce;
+ if (!nonce || typeof data.credential !== 'string') fail(401, 'Abra o login com Google novamente.');
+ let claims;
+ try {
+  const result = await jwtVerify(data.credential, googleKeys, {
+   issuer:['https://accounts.google.com','accounts.google.com'],
+   audience:googleClientId, algorithms:['RS256'], requiredClaims:['sub','iat','exp','nonce']
+  });
+  claims = result.payload;
+ } catch {
+  fail(401, 'Não foi possível confirmar sua conta Google. Tente novamente.');
+ }
+ if (claims.nonce !== nonce) fail(401, 'Abra o login com Google novamente.');
+ const sessionCookie = await googleSession(claims,nonce);
+ return send(res,200,{ok:true},{'Set-Cookie':[sessionCookie,`google_nonce=; Max-Age=0; ${cookieOptions}`]});
+}
 async function providerConfig(){
  if(!available()) fail(503,'O login com Google ainda não está configurado.');
  const config=await oidc.discovery(new URL('https://accounts.google.com'),process.env.GOOGLE_CLIENT_ID,process.env.GOOGLE_CLIENT_SECRET);
@@ -65,11 +133,19 @@ const server=http.createServer(async(req,res)=>{try{
   if(!preview)fail(404,'Convite inválido, revogado ou encerrado.');
   return send(res,200,{group:preview});
  }
- if(path==='/api/auth/providers'&&req.method==='GET')return send(res,200,{google:available()});
+ if(path==='/api/auth/providers'&&req.method==='GET')return send(res,200,
+  googleClientId && !available() ? {google:true,googleClientId} : {google:available()});
+ if (path==='/api/auth/google/nonce' || path==='/api/auth/google/credential') {
+  return await handleGooglePopup(req,res,path);
+ }
  const authRoute=path.match(/^\/api\/auth\/(google)\/(start|callback)$/);
  if(authRoute){const [,provider,action]=authRoute;const callback=authOrigin()+'/api/auth/'+provider+'/callback';
   if(action==='start'&&req.method==='GET'){if(process.env.VERCEL){const canonical=new URL(authOrigin());if((req.headers.host||'').toLowerCase()!==canonical.host.toLowerCase())return redirect(res,canonical.origin+url.pathname+url.search)}const config=await providerConfig(provider),state=oidc.randomState(),nonce=oidc.randomNonce(),verifier=oidc.randomPKCECodeVerifier();const invite=text(url.searchParams.get('invite'),100);await run('DELETE FROM oauth_attempts WHERE expires<?',Date.now());await run('INSERT INTO oauth_attempts VALUES(?,?,?,?,?,?)',state,provider,nonce,verifier,invite,Date.now()+600000);const params={redirect_uri:callback,scope:'openid email profile',state,nonce};if(verifier){params.code_challenge=await oidc.calculatePKCECodeChallenge(verifier);params.code_challenge_method='S256'}const authUrl=oidc.buildAuthorizationUrl(config,params);return redirect(res,authUrl.href,{'Set-Cookie':`oauth_state=${state}; HttpOnly; ${process.env.VERCEL?'Secure; ':''}SameSite=Lax; Path=/api/auth/; Max-Age=600`})}
-  if(action==='callback'&&req.method==='GET'){const form=url.searchParams;const state=form.get('state')||'';if(!state||cookie(req).oauth_state!==state)fail(400,'Não foi possível validar a solicitação de login.');const attempt=(await query(db,'DELETE FROM oauth_attempts WHERE state=? AND provider=? AND expires>? RETURNING *',state,provider,Date.now())).rows[0];if(!attempt)fail(400,'Esta tentativa de login expirou.');if(form.has('error')){const query=new URLSearchParams({auth_error:'cancelado'});if(attempt.invite)query.set('convite',attempt.invite);return redirect(res,'/?'+query.toString(),{'Set-Cookie':`oauth_state=; HttpOnly; Path=/api/auth/; Max-Age=0${process.env.VERCEL?'; Secure; SameSite=Lax':''}`})}const config=await providerConfig(provider);const responseUrl=new URL(callback);for(const [k,v] of form)responseUrl.searchParams.append(k,v);const result=await oidc.authorizationCodeGrant(config,responseUrl,{expectedState:state,expectedNonce:attempt.nonce,...(attempt.verifier?{pkceCodeVerifier:attempt.verifier}:{})},{redirect_uri:callback});const claims=result.claims();if(!claims?.sub)fail(400,'Não foi possível identificar sua conta.');const tx=await db.transaction('write');try{let identity=(await query(tx,'SELECT user_id FROM identities WHERE provider=? AND subject=?',provider,claims.sub)).rows[0];let id=identity?.user_id;if(!id){let display=text(claims.name,80);if(!display)display='Participante';const synthetic=`social-${token()}@accounts.invalid`;const created=await query(tx,'INSERT INTO users(name,email,password) VALUES(?,?,?)',display,synthetic,await passwordHash(token()));id=Number(created.lastInsertRowid);await query(tx,'INSERT INTO identities(provider,subject,user_id) VALUES(?,?,?)',provider,claims.sub,id)}const sessionToken=token();await query(tx,'INSERT INTO sessions VALUES(?,?,?)',sessionToken,id,Date.now()+30*86400000);await tx.commit();return redirect(res,attempt.invite?'/?convite='+encodeURIComponent(attempt.invite):'/',{'Set-Cookie':[`session=${sessionToken}; HttpOnly; SameSite=Strict; Path=/; Max-Age=2592000${process.env.VERCEL?'; Secure':''}`,`oauth_state=; HttpOnly; Path=/api/auth/; Max-Age=0${process.env.VERCEL?'; Secure; SameSite=Lax':''}`]})}catch(e){await tx.rollback();throw e}finally{tx.close()}}
+  if(action==='callback'&&req.method==='GET'){const form=url.searchParams;const state=form.get('state')||'';if(!state||cookie(req).oauth_state!==state)fail(400,'Não foi possível validar a solicitação de login.');const attempt=(await query(db,'DELETE FROM oauth_attempts WHERE state=? AND provider=? AND expires>? RETURNING *',state,provider,Date.now())).rows[0];if(!attempt)fail(400,'Esta tentativa de login expirou.');if(form.has('error')){const query=new URLSearchParams({auth_error:'cancelado'});if(attempt.invite)query.set('convite',attempt.invite);return redirect(res,'/?'+query.toString(),{'Set-Cookie':`oauth_state=; HttpOnly; Path=/api/auth/; Max-Age=0${process.env.VERCEL?'; Secure; SameSite=Lax':''}`})}const config=await providerConfig(provider);const responseUrl=new URL(callback);for(const [k,v] of form)responseUrl.searchParams.append(k,v);const result=await oidc.authorizationCodeGrant(config,responseUrl,{expectedState:state,expectedNonce:attempt.nonce,...(attempt.verifier?{pkceCodeVerifier:attempt.verifier}:{})},{redirect_uri:callback});const sessionCookie = await googleSession(result.claims());
+   return redirect(res,attempt.invite?'/?convite='+encodeURIComponent(attempt.invite):'/',{
+    'Set-Cookie':[sessionCookie,'oauth_state=; HttpOnly; Path=/api/auth/; Max-Age=0; SameSite=Lax'+secureCookie]
+   });
+  }
   fail(405,'Método não permitido.');
  }
  const b=req.method==='POST'?await body(req):{};
