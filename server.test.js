@@ -50,6 +50,10 @@ test('rodada preserva unicidade, privacidade e impede sorteio repetido', async (
   assert.equal((await request('invite?token=invalido')).status,404);
   const renewed=await request(`groups/${id}/invite`,{},accounts[0]);assert.equal(renewed.status,200);
   assert.equal((await request(`invite?token=${invite}`)).status,404);invite=renewed.data.invite;
+  assert.equal((await request(`groups/${id}/leave`,{},accounts[0])).status,403);
+  assert.equal((await request('join',{invite},accounts[1])).status,200);
+  assert.equal((await request(`groups/${id}/leave`,{},accounts[1])).status,200);
+  assert.equal((await request(`groups/${id}`,undefined,accounts[1])).status,404);
   for(const account of accounts.slice(1))assert.equal((await request('join',{invite},account)).status,200);
   assert.equal((await request(`groups/${id}/draw`,{},accounts[1])).status,403);
   assert.equal((await request(`groups/${id}/invite`,{},accounts[1])).status,403);
@@ -57,6 +61,7 @@ test('rodada preserva unicidade, privacidade e impede sorteio repetido', async (
   const draws=await Promise.all([request(`groups/${id}/draw`,{},accounts[0]),request(`groups/${id}/draw`,{},accounts[0])]);assert.deepEqual(draws.map(x=>x.status).sort(),[200,409]);
   const results=[];for(const account of accounts){const detail=await request(`groups/${id}`,undefined,account);assert.ok(!JSON.stringify(detail.data).includes('recipient'));results.push((await request(`groups/${id}/reveal`,undefined,account)).data.recipient.name)}
   assert.equal(new Set(results).size,3);results.forEach((name,i)=>assert.notEqual(name,`Pessoa ${i}`));
+  assert.equal((await request(`groups/${id}/leave`,{},accounts[1])).status,409);
   assert.equal((await request('join',{invite},accounts[0])).status,400);
   assert.equal((await request(`invite?token=${invite}`)).status,404);
   assert.equal((await request(`groups/${id}/invite`,{},accounts[0])).status,403);

@@ -184,8 +184,18 @@ const server=http.createServer(async(req,res)=>{try{
  if(path==='/api/groups'&&req.method==='GET')return send(res,200,{groups:await all(`SELECT g.id,g.name,g.date,g.state,(SELECT count(*) FROM members m WHERE m.group_id=g.id) count FROM groups g JOIN members me ON me.group_id=g.id WHERE me.user_id=? ORDER BY g.id DESC`,user.id)});
  if(path==='/api/groups'&&req.method==='POST') {const name=text(b.name,100);if(!name)fail(400,'Escolha um nome para o grupo.');const invite=token();const tx=await db.transaction('write');try{const r=await query(tx,'INSERT INTO groups(name,owner,date,place,budget,rules,invite) VALUES(?,?,?,?,?,?,?)',name,user.id,text(b.date,30),text(b.place,200),text(b.budget,100),text(b.rules,500),invite);await query(tx,'INSERT INTO members(group_id,user_id) VALUES(?,?)',Number(r.lastInsertRowid),user.id);await tx.commit();return send(res,200,{id:Number(r.lastInsertRowid)})}catch(e){await tx.rollback();throw e}finally{tx.close()}}
  if(path==='/api/join'&&req.method==='POST'){const tx=await db.transaction('write');try{const g=(await query(tx,'SELECT id,state FROM groups WHERE invite=?',text(b.invite,100))).rows[0];if(!g)fail(404,'Convite inválido ou revogado.');if(g.state!=='open')fail(400,'Este grupo já foi sorteado.');await query(tx,'INSERT OR IGNORE INTO members(group_id,user_id) VALUES(?,?)',g.id,user.id);await tx.commit();return send(res,200,{id:g.id})}catch(e){await tx.rollback();throw e}finally{tx.close()}}
- const match=path.match(/^\/api\/groups\/(\d+)(?:\/(wishes|draw|reveal|invite))?$/);if(match){const id=Number(match[1]), action=match[2],g=await groupFor(id,user.id);if(!g)fail(404,'Grupo não encontrado.');
+ const match=path.match(/^\/api\/groups\/(\d+)(?:\/(wishes|draw|reveal|invite|leave))?$/);if(match){const id=Number(match[1]), action=match[2],g=await groupFor(id,user.id);if(!g)fail(404,'Grupo não encontrado.');
   if(!action&&req.method==='GET'){const members=await all('SELECT u.id,u.name FROM members m JOIN users u ON u.id=m.user_id WHERE m.group_id=? ORDER BY u.name',id);const me=await get('SELECT wishes FROM members WHERE group_id=? AND user_id=?',id,user.id);return send(res,200,{group:{id:g.id,name:g.name,date:g.date,place:g.place,budget:g.budget,rules:g.rules,state:g.state,owner:g.owner===user.id,invite:g.owner===user.id&&g.state==='open'?g.invite:null},members,wishes:me.wishes})}
+  if(action==='leave'&&req.method==='POST'){
+   const tx=await db.transaction('write');
+   try{
+    const fresh=(await query(tx,'SELECT owner,state FROM groups WHERE id=?',id)).rows[0];
+    if(fresh.owner===user.id)fail(403,'Quem criou o grupo não pode sair por aqui.');
+    if(fresh.state!=='open')fail(409,'O grupo já foi sorteado. Entre em contato com a organização.');
+    await query(tx,'DELETE FROM members WHERE group_id=? AND user_id=?',id,user.id);
+    await tx.commit();return send(res,200,{ok:true});
+   }catch(e){if(!tx.closed)await tx.rollback();throw e}finally{tx.close()}
+  }
   if(action==='wishes'&&req.method==='POST'){await run('UPDATE members SET wishes=? WHERE group_id=? AND user_id=?',text(b.wishes,3000),id,user.id);return send(res,200,{ok:true})}
   if(action==='invite'&&req.method==='POST'){
    if(g.owner!==user.id)fail(403,'Não é possível renovar este convite.');
