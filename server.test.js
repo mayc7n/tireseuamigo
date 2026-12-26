@@ -64,7 +64,7 @@ test('rodada preserva unicidade, privacidade e impede sorteio repetido', async (
   assert.equal((await request('login',{email:'externa@example.com',password:'senha123'})).status,429);
   assert.equal((await request('logout',{},outsider)).status,200);
   assert.equal((await request('groups',undefined,outsider)).status,401);
- }finally{server.kill();await new Promise(r=>server.once('exit',r));rmSync(dir,{recursive:true,force:true})}
+ }finally{if(server.exitCode===null&&server.signalCode===null){const exited=new Promise(r=>server.once('exit',r));server.kill();await exited}rmSync(dir,{recursive:true,force:true,maxRetries:5,retryDelay:100})}
 });
 
 
@@ -76,5 +76,5 @@ test('login iniciado em outro domínio é redirecionado para a origem fixa antes
   for(let i=0;i<60;i++){try{await fetch(base+'/api/me');break}catch{await new Promise(r=>setTimeout(r,50))}}
   const response=await fetch(base+'/api/auth/google/start?invite=teste',{redirect:'manual',headers:{host:'outro.vercel.app'}});
   assert.equal(response.status,302);assert.equal(response.headers.get('location'),'https://tireseuamigo.vercel.app/api/auth/google/start?invite=teste');assert.equal(response.headers.get('set-cookie'),null);
- }finally{const exited=new Promise(r=>server.once('exit',r));server.kill();await exited;rmSync(dir,{recursive:true,force:true,maxRetries:5,retryDelay:100})}
+ }finally{if(server.exitCode===null&&server.signalCode===null){const exited=new Promise(r=>server.once('exit',r));server.kill();await exited}rmSync(dir,{recursive:true,force:true,maxRetries:5,retryDelay:100})}
 });
