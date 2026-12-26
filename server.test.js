@@ -12,6 +12,8 @@ test('rodada preserva unicidade, privacidade e impede sorteio repetido', async (
  async function request(path,data,cookie){const r=await fetch(base+'/api/'+path,{method:data===undefined?'GET':'POST',headers:{...(data===undefined?{}:{'content-type':'application/json'}),...(cookie?{cookie}:{})},body:data===undefined?undefined:JSON.stringify(data)});return {status:r.status,data:await r.json(),cookie:r.headers.get('set-cookie')?.split(';')[0]}}
  try{
   for(let i=0;i<60;i++){try{await fetch(base+'/api/me');break}catch{await new Promise(r=>setTimeout(r,50))}}
+  assert.deepEqual((await request('auth/providers')).data,{google:false,apple:false});
+  assert.equal((await request('auth/google/callback?state=falso&code=falso')).status,400);
   const accounts=[];for(let i=0;i<3;i++)accounts.push((await request('register',{name:`Pessoa ${i}`,email:`p${i}@example.com`,password:'senha123'})).cookie);
   const created=await request('groups',{name:'Encontro',budget:'Até R$ 50'},accounts[0]);assert.equal(created.status,200);const id=created.data.id;
   const before=await request(`groups/${id}`,undefined,accounts[0]);const invite=before.data.group.invite;

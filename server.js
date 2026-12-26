@@ -2,6 +2,8 @@ import http from 'node:http';
 import { createClient } from '@libsql/client';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import * as oidc from 'openid-client';
+import { SignJWT, importPKCS8 } from 'jose';
 import { randomBytes, randomInt, scryptSync, timingSafeEqual } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 
@@ -11,7 +13,9 @@ await db.executeMultiple(`PRAGMA foreign_keys=ON;
 CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT UNIQUE NOT NULL, password TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), expires INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS groups(id INTEGER PRIMARY KEY, name TEXT NOT NULL, owner INTEGER NOT NULL REFERENCES users(id), date TEXT, place TEXT, budget TEXT, rules TEXT, invite TEXT UNIQUE NOT NULL, state TEXT NOT NULL DEFAULT 'open');
-CREATE TABLE IF NOT EXISTS members(group_id INTEGER NOT NULL REFERENCES groups(id), user_id INTEGER NOT NULL REFERENCES users(id), wishes TEXT NOT NULL DEFAULT '', recipient INTEGER REFERENCES users(id), PRIMARY KEY(group_id,user_id));`);
+CREATE TABLE IF NOT EXISTS members(group_id INTEGER NOT NULL REFERENCES groups(id), user_id INTEGER NOT NULL REFERENCES users(id), wishes TEXT NOT NULL DEFAULT '', recipient INTEGER REFERENCES users(id), PRIMARY KEY(group_id,user_id));
+CREATE TABLE IF NOT EXISTS identities(provider TEXT NOT NULL, subject TEXT NOT NULL, user_id INTEGER NOT NULL REFERENCES users(id), PRIMARY KEY(provider,subject));
+CREATE TABLE IF NOT EXISTS oauth_attempts(state TEXT PRIMARY KEY, provider TEXT NOT NULL, nonce TEXT NOT NULL, verifier TEXT, invite TEXT, expires INTEGER NOT NULL);`);
 const query=(client,sql,...args)=>client.execute({sql,args});
 const get=async(q,...p)=>(await query(db,q,...p)).rows[0], all=async(q,...p)=>(await query(db,q,...p)).rows, run=(q,...p)=>query(db,q,...p);
 const token=()=>randomBytes(32).toString('hex');
@@ -24,9 +28,27 @@ const session=(req)=>get('SELECT users.id,users.name,users.email FROM sessions J
 const groupFor=(id,uid)=>get('SELECT groups.* FROM groups JOIN members ON members.group_id=groups.id WHERE groups.id=? AND members.user_id=?',id,uid);
 function body(req){return new Promise((resolve,reject)=>{let data='';req.on('data',c=>{data+=c;if(data.length>20000){reject(Object.assign(new Error('Dados muito grandes.'),{status:413}));req.destroy()}});req.on('end',()=>{try{resolve(data?JSON.parse(data):{})}catch{reject(Object.assign(new Error('Dados inválidos.'),{status:400}))}});req.on('error',reject)})}
 function send(res,status,data,headers={}){res.writeHead(status,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store',...headers});res.end(JSON.stringify(data))}
+const authOrigin=()=>process.env.AUTH_ORIGIN || (process.env.VERCEL?'https://tireseuamigo.vercel.app':`http://localhost:${process.env.PORT||3000}`);
+const available=(provider)=>provider==='google'?Boolean(process.env.GOOGLE_CLIENT_ID&&process.env.GOOGLE_CLIENT_SECRET):Boolean(process.env.APPLE_CLIENT_ID&&process.env.APPLE_TEAM_ID&&process.env.APPLE_KEY_ID&&process.env.APPLE_PRIVATE_KEY);
+async function providerConfig(provider){
+ if(!available(provider)) fail(503,'Este login ainda não está configurado.');
+ if(provider==='google'){const config=await oidc.discovery(new URL('https://accounts.google.com'),process.env.GOOGLE_CLIENT_ID,process.env.GOOGLE_CLIENT_SECRET);oidc.enableNonRepudiationChecks(config);return config;}
+ const key=await importPKCS8(process.env.APPLE_PRIVATE_KEY.replace(/\\n/g,'\n'),'ES256');
+ const secret=await new SignJWT({}).setProtectedHeader({alg:'ES256',kid:process.env.APPLE_KEY_ID}).setIssuer(process.env.APPLE_TEAM_ID).setSubject(process.env.APPLE_CLIENT_ID).setAudience('https://appleid.apple.com').setIssuedAt().setExpirationTime('5m').sign(key);
+ const config=await oidc.discovery(new URL('https://appleid.apple.com'),process.env.APPLE_CLIENT_ID,secret,oidc.ClientSecretPost(secret));oidc.enableNonRepudiationChecks(config);return config;
+}
+function rawBody(req){return new Promise((resolve,reject)=>{let data='';req.on('data',c=>{data+=c;if(data.length>20000)reject(new Error('Resposta grande demais.'))});req.on('end',()=>resolve(data));req.on('error',reject)})}
+function redirect(res,where,headers={}){res.writeHead(302,{Location:where,'Cache-Control':'no-store',...headers});res.end()}
 const server=http.createServer(async(req,res)=>{try{
  const url=new URL(req.url,'http://localhost'); const path=url.pathname;
  if(!path.startsWith('/api/')){const file=path==='/style.css'?'style.css':path==='/app.js'?'app.js':'index.html';const data=await readFile(new URL(`./public/${file}`,import.meta.url));res.writeHead(200,{'Content-Type':file.endsWith('.css')?'text/css; charset=utf-8':file.endsWith('.js')?'text/javascript; charset=utf-8':'text/html; charset=utf-8','X-Content-Type-Options':'nosniff'});return res.end(data)}
+ if(path==='/api/auth/providers'&&req.method==='GET')return send(res,200,{google:available('google'),apple:available('apple')});
+ const authRoute=path.match(/^\/api\/auth\/(google|apple)\/(start|callback)$/);
+ if(authRoute){const [,provider,action]=authRoute;const callback=authOrigin()+'/api/auth/'+provider+'/callback';
+  if(action==='start'&&req.method==='GET'){const config=await providerConfig(provider),state=oidc.randomState(),nonce=oidc.randomNonce(),verifier=provider==='google'?oidc.randomPKCECodeVerifier():null;const invite=text(url.searchParams.get('invite'),100);await run('DELETE FROM oauth_attempts WHERE expires<?',Date.now());await run('INSERT INTO oauth_attempts VALUES(?,?,?,?,?,?)',state,provider,nonce,verifier,invite,Date.now()+600000);const params={redirect_uri:callback,scope:provider==='apple'?'openid name email':'openid email profile',state,nonce};if(verifier){params.code_challenge=await oidc.calculatePKCECodeChallenge(verifier);params.code_challenge_method='S256'}if(provider==='apple')params.response_mode='form_post';const authUrl=oidc.buildAuthorizationUrl(config,params);return redirect(res,authUrl.href,{'Set-Cookie':`oauth_state=${state}; HttpOnly; ${process.env.VERCEL?'Secure; SameSite=None':'SameSite=Lax'}; Path=/api/auth/; Max-Age=600`})}
+  if(action==='callback'&&((provider==='google'&&req.method==='GET')||(provider==='apple'&&req.method==='POST'))){let form; if(provider==='apple')form=new URLSearchParams(await rawBody(req));else form=url.searchParams;const state=form.get('state')||'';if(!state||cookie(req).oauth_state!==state)fail(400,'Não foi possível validar a solicitação de login.');const attempt=await get('SELECT * FROM oauth_attempts WHERE state=? AND provider=? AND expires>?',state,provider,Date.now());if(!attempt)fail(400,'Esta tentativa de login expirou.');await run('DELETE FROM oauth_attempts WHERE state=?',state);const config=await providerConfig(provider);const responseUrl=new URL(callback);for(const [k,v] of form)responseUrl.searchParams.append(k,v);const result=await oidc.authorizationCodeGrant(config,responseUrl,{expectedState:state,expectedNonce:attempt.nonce,...(attempt.verifier?{pkceCodeVerifier:attempt.verifier}:{})},{redirect_uri:callback});const claims=result.claims();if(!claims?.sub)fail(400,'Não foi possível identificar sua conta.');const tx=await db.transaction('write');try{let identity=(await query(tx,'SELECT user_id FROM identities WHERE provider=? AND subject=?',provider,claims.sub)).rows[0];let id=identity?.user_id;if(!id){let display=text(claims.name,80);if(!display&&provider==='apple'){try{const details=JSON.parse(form.get('user')||'{}');display=text([details.name?.firstName,details.name?.lastName].filter(Boolean).join(' '),80)}catch{}}if(!display)display='Participante';const synthetic=`social-${token()}@accounts.invalid`;const created=await query(tx,'INSERT INTO users(name,email,password) VALUES(?,?,?)',display,synthetic,passwordHash(token()));id=Number(created.lastInsertRowid);await query(tx,'INSERT INTO identities(provider,subject,user_id) VALUES(?,?,?)',provider,claims.sub,id)}const sessionToken=token();await query(tx,'INSERT INTO sessions VALUES(?,?,?)',sessionToken,id,Date.now()+30*86400000);await tx.commit();return redirect(res,attempt.invite?'/?convite='+encodeURIComponent(attempt.invite):'/',{'Set-Cookie':[`session=${sessionToken}; HttpOnly; SameSite=Strict; Path=/; Max-Age=2592000${process.env.VERCEL?'; Secure':''}`,`oauth_state=; HttpOnly; Path=/api/auth/; Max-Age=0${process.env.VERCEL?'; Secure; SameSite=None':''}`]})}catch(e){await tx.rollback();throw e}finally{tx.close()}}
+  fail(405,'Método não permitido.');
+ }
  const b=req.method==='POST'?await body(req):{};
  if(path==='/api/register'&&req.method==='POST'){
   const name=text(b.name,80),email=text(b.email,200).toLowerCase(),password=String(b.password||'');
