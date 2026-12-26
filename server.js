@@ -1,3 +1,4 @@
+import { getCatalog } from './catalog.js';
 import http from 'node:http';
 import { createClient } from '@libsql/client';
 import { resolve } from 'node:path';
@@ -7,6 +8,7 @@ import { createRemoteJWKSet, jwtVerify } from 'jose';
 import { randomBytes, randomInt, scrypt, timingSafeEqual, createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { promisify } from 'node:util';
+import { parseGift } from './gifts.js';
 
 if (process.env.VERCEL && !process.env.TURSO_DATABASE_URL) throw new Error('Configure TURSO_DATABASE_URL e TURSO_AUTH_TOKEN antes de usar o aplicativo na Vercel.');
 const db = createClient({ url: process.env.TURSO_DATABASE_URL || pathToFileURL(resolve(process.env.DB_PATH || 'amigo.sqlite')).href, authToken: process.env.TURSO_AUTH_TOKEN || undefined });
@@ -15,6 +17,13 @@ CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, name TEXT NOT NULL, ema
 CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), expires INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS groups(id INTEGER PRIMARY KEY, name TEXT NOT NULL, owner INTEGER NOT NULL REFERENCES users(id), date TEXT, place TEXT, budget TEXT, rules TEXT, invite TEXT UNIQUE NOT NULL, state TEXT NOT NULL DEFAULT 'open');
 CREATE TABLE IF NOT EXISTS members(group_id INTEGER NOT NULL REFERENCES groups(id), user_id INTEGER NOT NULL REFERENCES users(id), wishes TEXT NOT NULL DEFAULT '', recipient INTEGER REFERENCES users(id), PRIMARY KEY(group_id,user_id));
+CREATE TABLE IF NOT EXISTS gift_links(
+ id INTEGER PRIMARY KEY AUTOINCREMENT,
+ group_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
+ url TEXT NOT NULL, title TEXT NOT NULL, store TEXT NOT NULL,
+ FOREIGN KEY(group_id,user_id) REFERENCES members(group_id,user_id) ON DELETE CASCADE,
+ UNIQUE(group_id,user_id,url)
+);
 CREATE TABLE IF NOT EXISTS identities(provider TEXT NOT NULL, subject TEXT NOT NULL, user_id INTEGER NOT NULL REFERENCES users(id), PRIMARY KEY(provider,subject));
 CREATE TABLE IF NOT EXISTS oauth_attempts(state TEXT PRIMARY KEY, provider TEXT NOT NULL, nonce TEXT NOT NULL, verifier TEXT, invite TEXT, expires INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS login_attempts(identity TEXT PRIMARY KEY, attempts INTEGER NOT NULL, expires INTEGER NOT NULL);`);
@@ -29,6 +38,39 @@ const text=(v,max=200)=>String(v??'').trim().slice(0,max);
 const cookie=(req)=>Object.fromEntries((req.headers.cookie||'').split(';').map(x=>x.trim().split('=')));
 const session=(req)=>get('SELECT users.id,users.name,users.email FROM sessions JOIN users ON users.id=sessions.user_id WHERE token=? AND expires>?',cookie(req).session||'',Date.now());
 const groupFor=(id,uid)=>get('SELECT groups.* FROM groups JOIN members ON members.group_id=groups.id WHERE groups.id=? AND members.user_id=?',id,uid);
+async function giftsFor(client,groupId,userId) {
+ return (await query(client,
+  'SELECT id,url,title,store FROM gift_links WHERE group_id=? AND user_id=? ORDER BY id DESC',
+  groupId,userId)).rows;
+}
+
+async function updateGifts(groupId,userId,data) {
+ const removing = Object.hasOwn(data,'remove');
+ if (removing && (!Number.isSafeInteger(data.remove) || data.remove<1)) fail(400,'Escolha um presente válido.');
+ const gift = removing ? null : parseGift({url:data.url,title:data.title});
+ const tx = await db.transaction('write');
+ try {
+  // A pessoa pode ter saído entre a autorização inicial e o início da transação.
+  const member = await query(tx,'SELECT 1 FROM members WHERE group_id=? AND user_id=?',groupId,userId);
+  if (!member.rows.length) fail(404,'Grupo não encontrado.');
+  if (removing) {
+   const deleted = await query(tx,'DELETE FROM gift_links WHERE group_id=? AND user_id=? AND id=?',groupId,userId,data.remove);
+   if (!deleted.rowsAffected) fail(404,'Presente não encontrado na sua lista.');
+  } else {
+   const links = await giftsFor(tx,groupId,userId);
+   if (links.some(item=>item.url===gift.url)) fail(409,'Esse link já está na sua lista.');
+   if (links.length>=12) fail(400,'Sua lista já tem 12 links. Remova um antes de adicionar outro.');
+   await query(tx,'INSERT INTO gift_links(group_id,user_id,url,title,store) VALUES(?,?,?,?,?)',
+    groupId,userId,gift.url,gift.title,gift.store);
+  }
+  const gifts = await giftsFor(tx,groupId,userId);
+  await tx.commit();
+  return gifts;
+ } catch (error) {
+  if (!tx.closed) await tx.rollback();
+  throw error;
+ } finally {tx.close()}
+}
 function body(req){return new Promise((resolve,reject)=>{
  const chunks=[];let length=0;
  req.on('data',chunk=>{length+=chunk.length;if(length<=20000)chunks.push(chunk)});
@@ -132,7 +174,7 @@ async function countLoginAttempt(email){
 function redirect(res,where,headers={}){res.writeHead(302,{Location:where,'Cache-Control':'no-store',...headers});res.end()}
 const server=http.createServer(async(req,res)=>{try{
  const url=new URL(req.url,'http://localhost'); const path=url.pathname;
- if(!path.startsWith('/api/')){const file=path==='/style.css'?'style.css':path==='/app.js'?'app.js':'index.html';const data=await readFile(new URL(`./public/${file}`,import.meta.url));res.writeHead(200,{'Content-Type':file.endsWith('.css')?'text/css; charset=utf-8':file.endsWith('.js')?'text/javascript; charset=utf-8':'text/html; charset=utf-8','X-Content-Type-Options':'nosniff'});return res.end(data)}
+ if(!path.startsWith('/api/')){const file=['/style.css','/app.js','/vitrine.css','/vitrine.js'].includes(path)?path.slice(1):'index.html';const data=await readFile(new URL(`./public/${file}`,import.meta.url));res.writeHead(200,{'Content-Type':file.endsWith('.css')?'text/css; charset=utf-8':file.endsWith('.js')?'text/javascript; charset=utf-8':'text/html; charset=utf-8','X-Content-Type-Options':'nosniff'});return res.end(data)}
  if(path==='/api/invite'&&req.method==='GET'){
   const invite=text(url.searchParams.get('token'),100);
   const preview=await get(`SELECT g.name,u.name AS organizer,g.date,g.place,g.budget,g.rules FROM groups g JOIN users u ON u.id=g.owner WHERE g.invite=? AND g.state='open'`,invite);
@@ -184,14 +226,31 @@ const server=http.createServer(async(req,res)=>{try{
  if(path==='/api/groups'&&req.method==='GET')return send(res,200,{groups:await all(`SELECT g.id,g.name,g.date,g.state,(SELECT count(*) FROM members m WHERE m.group_id=g.id) count FROM groups g JOIN members me ON me.group_id=g.id WHERE me.user_id=? ORDER BY g.id DESC`,user.id)});
  if(path==='/api/groups'&&req.method==='POST') {const name=text(b.name,100);if(!name)fail(400,'Escolha um nome para o grupo.');const invite=token();const tx=await db.transaction('write');try{const r=await query(tx,'INSERT INTO groups(name,owner,date,place,budget,rules,invite) VALUES(?,?,?,?,?,?,?)',name,user.id,text(b.date,30),text(b.place,200),text(b.budget,100),text(b.rules,500),invite);await query(tx,'INSERT INTO members(group_id,user_id) VALUES(?,?)',Number(r.lastInsertRowid),user.id);await tx.commit();return send(res,200,{id:Number(r.lastInsertRowid)})}catch(e){await tx.rollback();throw e}finally{tx.close()}}
  if(path==='/api/join'&&req.method==='POST'){const tx=await db.transaction('write');try{const g=(await query(tx,'SELECT id,state FROM groups WHERE invite=?',text(b.invite,100))).rows[0];if(!g)fail(404,'Convite inválido ou revogado.');if(g.state!=='open')fail(400,'Este grupo já foi sorteado.');await query(tx,'INSERT OR IGNORE INTO members(group_id,user_id) VALUES(?,?)',g.id,user.id);await tx.commit();return send(res,200,{id:g.id})}catch(e){await tx.rollback();throw e}finally{tx.close()}}
- const match=path.match(/^\/api\/groups\/(\d+)(?:\/(wishes|draw|reveal|invite|leave))?$/);if(match){const id=Number(match[1]), action=match[2],g=await groupFor(id,user.id);if(!g)fail(404,'Grupo não encontrado.');
-  if(!action&&req.method==='GET'){const members=await all('SELECT u.id,u.name FROM members m JOIN users u ON u.id=m.user_id WHERE m.group_id=? ORDER BY u.name',id);const me=await get('SELECT wishes FROM members WHERE group_id=? AND user_id=?',id,user.id);return send(res,200,{group:{id:g.id,name:g.name,date:g.date,place:g.place,budget:g.budget,rules:g.rules,state:g.state,owner:g.owner===user.id,invite:g.owner===user.id&&g.state==='open'?g.invite:null},members,wishes:me.wishes})}
+ const match=path.match(/^\/api\/groups\/(\d+)(?:\/(wishes|draw|reveal|invite|leave|gifts|catalog))?$/);if(match){const id=Number(match[1]), action=match[2],g=await groupFor(id,user.id);if(!g)fail(404,'Grupo não encontrado.');
+  if(!action&&req.method==='GET'){
+   const members=await all('SELECT u.id,u.name FROM members m JOIN users u ON u.id=m.user_id WHERE m.group_id=? ORDER BY u.name',id);
+   const me=await get('SELECT wishes FROM members WHERE group_id=? AND user_id=?',id,user.id);
+   if(!me)fail(404,'Grupo não encontrado.');
+   return send(res,200,{group:{id:g.id,name:g.name,date:g.date,place:g.place,budget:g.budget,rules:g.rules,state:g.state,owner:g.owner===user.id,invite:g.owner===user.id&&g.state==='open'?g.invite:null},members,wishes:me.wishes,gifts:await giftsFor(db,id,user.id)});
+  }
+  if(action==='catalog'&&req.method==='GET'){
+   const q=(url.searchParams.get('q')||'').trim();
+   if(q.length<2||q.length>100)return send(res,200,{items:[]});
+   const items=[];
+   for(const item of await getCatalog(q)){
+    try { items.push(parseGift(item)) } catch { continue }
+    if(items.length===12)break;
+   }
+   return send(res,200,{items});
+  }
+  if(action==='gifts'&&req.method==='POST')return send(res,200,{gifts:await updateGifts(id,user.id,b)});
   if(action==='leave'&&req.method==='POST'){
    const tx=await db.transaction('write');
    try{
     const fresh=(await query(tx,'SELECT owner,state FROM groups WHERE id=?',id)).rows[0];
     if(fresh.owner===user.id)fail(403,'Quem criou o grupo não pode sair por aqui.');
     if(fresh.state!=='open')fail(409,'O grupo já foi sorteado. Entre em contato com a organização.');
+    await query(tx,'DELETE FROM gift_links WHERE group_id=? AND user_id=?',id,user.id);
     await query(tx,'DELETE FROM members WHERE group_id=? AND user_id=?',id,user.id);
     await tx.commit();return send(res,200,{ok:true});
    }catch(e){if(!tx.closed)await tx.rollback();throw e}finally{tx.close()}
@@ -206,7 +265,12 @@ const server=http.createServer(async(req,res)=>{try{
    }catch(e){if(!tx.closed)await tx.rollback();throw e}finally{tx.close()}
   }
   if(action==='draw'&&req.method==='POST'){if(g.owner!==user.id)fail(403,'Somente quem criou o grupo pode sortear.');const tx=await db.transaction('write');try{const fresh=(await query(tx,'SELECT state FROM groups WHERE id=?',id)).rows[0];if(fresh.state!=='open')fail(409,'Este grupo já foi sorteado.');const ids=(await query(tx,'SELECT user_id FROM members WHERE group_id=? ORDER BY user_id',id)).rows.map(x=>x.user_id);if(ids.length<3)fail(400,'São necessárias pelo menos três pessoas.');let shuffled,attempt=0;do{shuffled=[...ids];for(let i=shuffled.length-1;i>0;i--){const j=randomInt(i+1);[shuffled[i],shuffled[j]]=[shuffled[j],shuffled[i]]}attempt++}while(shuffled.some((x,i)=>x===ids[i])&&attempt<1000);if(shuffled.some((x,i)=>x===ids[i]))fail(503,'Não foi possível concluir o sorteio. Tente novamente.');for(let i=0;i<ids.length;i++)await query(tx,'UPDATE members SET recipient=? WHERE group_id=? AND user_id=?',shuffled[i],id,ids[i]);await query(tx,"UPDATE groups SET state='drawn' WHERE id=?",id);await tx.commit();return send(res,200,{ok:true})}catch(e){await tx.rollback();throw e}finally{tx.close()}}
-  if(action==='reveal'&&req.method==='GET'){if(g.state!=='drawn')fail(400,'O sorteio ainda não aconteceu.');const recipient=await get('SELECT u.name,m.wishes FROM members mine JOIN users u ON u.id=mine.recipient JOIN members m ON m.group_id=mine.group_id AND m.user_id=u.id WHERE mine.group_id=? AND mine.user_id=?',id,user.id);return send(res,200,{recipient})}
+  if(action==='reveal'&&req.method==='GET'){
+   if(g.state!=='drawn')fail(400,'O sorteio ainda não aconteceu.');
+   const recipient=await get('SELECT u.id,u.name,m.wishes FROM members mine JOIN users u ON u.id=mine.recipient JOIN members m ON m.group_id=mine.group_id AND m.user_id=u.id WHERE mine.group_id=? AND mine.user_id=?',id,user.id);
+   if(!recipient)fail(404,'Resultado não encontrado.');
+   return send(res,200,{recipient:{name:recipient.name,wishes:recipient.wishes,gifts:await giftsFor(db,id,recipient.id)}});
+  }
  }
  fail(404,'Página não encontrada.');
 }catch(e){if(!res.headersSent)send(res,e.status||500,{error:e.status?e.message:'Não foi possível concluir. Tente novamente.'});}});
