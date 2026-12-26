@@ -1,4 +1,4 @@
-import { getCatalog } from './catalog.js';
+import { catalogStores, getCatalog } from './catalog.js';
 import http from 'node:http';
 import { createClient } from '@libsql/client';
 import { resolve } from 'node:path';
@@ -235,13 +235,10 @@ const server=http.createServer(async(req,res)=>{try{
   }
   if(action==='catalog'&&req.method==='GET'){
    const q=(url.searchParams.get('q')||'').trim();
-   if(q.length<2||q.length>100)return send(res,200,{items:[]});
-   const items=[];
-   for(const item of await getCatalog(q)){
-    try { items.push(parseGift(item)) } catch { continue }
-    if(items.length===12)break;
-   }
-   return send(res,200,{items});
+   const store=url.searchParams.get('store');
+   if(store&&!catalogStores.includes(store))fail(400,'Escolha uma loja da lista.');
+   if(q.length<2||q.length>100)fail(400,'Digite entre 2 e 100 caracteres para buscar.');
+   return send(res,200,await getCatalog(q,store));
   }
   if(action==='gifts'&&req.method==='POST')return send(res,200,{gifts:await updateGifts(id,user.id,b)});
   if(action==='leave'&&req.method==='POST'){

@@ -93,6 +93,31 @@
   gap: 8px;
 }
 
+.gift-filter {
+  grid-column: 1 / -1;
+  display: grid;
+  gap: 5px;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.gift-filter select {
+  min-height: 44px;
+  width: 100%;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--paper);
+  color: var(--ink);
+  font: inherit;
+  font-size: 16px;
+}
+
+.gift-external {
+  display: grid;
+  gap: 8px;
+}
+
 .gift-form :is(input, label),
 .gift-search > * {
   min-width: 0;

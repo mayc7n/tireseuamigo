@@ -10,6 +10,7 @@
   })[c]);
   const arrow = '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 18 18 6M7 6h11v11"/></svg>';
   const external = 'target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer"';
+  const currency = new Intl.NumberFormat('pt-BR', {style:'currency', currency:'BRL'});
 
   function product(text) {
     const match = text.match(/https?:\/\/[^\s<>"']+/i);
@@ -35,7 +36,8 @@
     if (!safe) return '';
     const name = escape(gift.title || safe.store);
     const price = Number.isFinite(gift.price) && gift.price > 0
-      ? ' · ' + gift.price.toLocaleString('pt-BR', {style:'currency', currency:'BRL'}) : '';
+      ? ' · ' + currency.format(gift.price) + (gift.maxPrice > gift.price
+        ? ' a ' + currency.format(gift.maxPrice) : '') : '';
     return `<article class="gift-card">
       <a class="gift-open" href="${escape(safe.url)}" ${external} aria-label="Abrir ${name} em ${escape(safe.store)} em nova aba">
         <span class="gift-label">${escape(safe.store)}${price}</span><strong>${name}</strong>${arrow}
@@ -52,7 +54,7 @@
     root.classList.add('vitrine');
     root.innerHTML = `
       <div class="gift-head"><h3>Presentes com link</h3><small aria-live="polite"></small></div>
-      ${budget ? `<p class="notice">Valor combinado · ${escape(budget)}</p>` : ''}
+      <p class="notice">Valor combinado · ${escape(budget || 'A combinar')}</p>
       <div class="gift-list"></div>
       <div class="gift-tabs" role="group" aria-label="Como adicionar um presente">
         <button type="button" data-mode="link" aria-pressed="true">Colar link</button>
@@ -72,19 +74,28 @@
       </form>
       <section data-pane="search" hidden>
         <form class="gift-search">
-          <input type="search" aria-label="O que você gostaria de ganhar?" required maxlength="100" placeholder="Ex. Fone sem fio">
+          <input type="search" aria-label="O que você gostaria de ganhar?" required minlength="2" maxlength="100" placeholder="Ex. Fone sem fio">
           <button class="btn">Buscar</button>
+          <label class="gift-filter">Loja
+            <select name="store">
+              <option value="">Todas as lojas</option>
+              ${stores.map(([name]) => `<option>${name}</option>`).join('')}
+            </select>
+          </label>
         </form>
         <div class="gift-chips">${['Café especial','Livro de receitas','Jogo de cartas'].map(q=>`<button type="button">${q}</button>`).join('')}</div>
         <p class="notice" role="status" data-search-status></p>
         <div class="gift-results"></div>
-        <p class="notice">A loja abre em outra aba. Copie o link do presente e volte aqui para colar. No TikTok, a busca é geral.</p>
-        <div class="gift-stores"></div>
+        <section class="gift-external" hidden aria-label="Buscar fora do app">
+          <p class="notice">Abra a loja em outra aba e copie o link do presente. O TikTok abre a busca geral.</p>
+          <div class="gift-stores"></div>
+        </section>
       </section>
       <p class="error" role="alert"></p>`;
     const linkForm = get('[data-pane="link"]');
     const search = get('.gift-search');
     const query = get('input[type=search]');
+    const store = get('[name=store]');
     const input = get('[name=product]');
     const title = get('[name=title]');
     const save = get('[data-save]');
@@ -159,22 +170,43 @@
       status.textContent = '';
       results.replaceChildren();
       const q = query.value.trim();
-      get('.gift-stores').innerHTML = q ? stores.map(([name,,url]) =>
+      const selected = stores.filter(([name]) => !store.value || name === store.value);
+      get('.gift-external').hidden = q.length < 2;
+      get('.gift-stores').innerHTML = q.length >= 2 ? selected.map(([name,,url]) =>
         `<a href="${escape(url(q))}" ${external}>${name}${arrow}</a>`).join('') : '';
     }
     query.oninput = refreshStores;
+    store.onchange = () => {
+      refreshStores();
+      if (query.value.trim().length >= 2) search.requestSubmit();
+    };
     search.onsubmit = async event => {
       event.preventDefault();
       refreshStores();
       const q = query.value.trim();
-      if (!q) {query.focus(); return;}
+      if (q.length < 2) {
+        status.textContent = 'Digite pelo menos 2 caracteres para buscar.';
+        query.focus();
+        return;
+      }
       const current = request;
       status.textContent = 'Procurando presentes…';
       try {
-        const response = await api(path + '/catalog?q=' + encodeURIComponent(q));
+        const params = new URLSearchParams({q, store:store.value});
+        const response = await api(path + '/catalog?' + params);
         if (current !== request) return;
         found = response.items || [];
-        status.textContent = found.length ? 'Ideias para adicionar com um toque' : 'Escolha uma loja para continuar a busca.';
+        if (found.length) {
+          status.textContent = response.unavailable
+            ? 'Resultados no app. Uma loja está indisponível no momento.'
+            : 'Resultados no app. Confira o preço atualizado na loja.';
+        } else if (response.unavailable) {
+          status.textContent = 'Catálogo indisponível agora. Continue a busca na loja.';
+        } else {
+          status.textContent = response.available
+            ? 'Nenhum resultado no app. Tente outro termo ou abra a loja.'
+            : 'Busca disponível no site da loja.';
+        }
         results.innerHTML = found.map((item,i)=>card(item,`<button type="button" class="gift-add" data-add="${i}" aria-label="Adicionar ${escape(item.title)}">Adicionar</button>`)).join('');
         controls();
       } catch {

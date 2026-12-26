@@ -11,7 +11,8 @@ test('presentes privados de três participantes e revelação individual', async
  const port = String(52000 + Math.floor(Math.random()*10000));
  const server = spawn(process.execPath, ['server.js'], {
   env: {...process.env, PORT:port, DB_PATH:join(dir,'test.sqlite'), TURSO_DATABASE_URL:'',
-   TURSO_AUTH_TOKEN:'', VERCEL:'', GOOGLE_CLIENT_ID:'', GOOGLE_CLIENT_SECRET:''},
+   TURSO_AUTH_TOKEN:'', VERCEL:'', GOOGLE_CLIENT_ID:'', GOOGLE_CLIENT_SECRET:'',
+   MELI_ACCESS_TOKEN:'', SHOPEE_APP_ID:'', SHOPEE_APP_SECRET:''},
   stdio:['ignore','pipe','inherit']
  });
  const exited = once(server, 'exit');
@@ -42,12 +43,19 @@ test('presentes privados de três participantes e revelação individual', async
   await api(person,'register',{name:person.name,email:person.name+'@example.com',password:'senha123'});
  }
  const [owner,guest] = people;
+ const outsider = {};
+ await api(outsider,'register',{name:'Dora',email:'dora@example.com',password:'senha123'});
  const group = 'groups/'+(await api(owner,'groups',{name:'Família'})).id;
  const gifts = group+'/gifts';
  const {invite} = (await api(owner,group)).group;
  await api(guest,group,undefined,404);
  await api(guest,gifts,{url:guest.url},404);
  for (const person of people.slice(1)) await api(person,'join',{invite});
+ const search = group+'/catalog?q=livro&store=Amazon';
+ assert.deepEqual(await api(owner,search),{items:[],available:false,unavailable:false});
+ await api(outsider,search,undefined,404);
+ await api(outsider,group+'/reveal',undefined,404);
+ await api(owner,group+'/catalog?q=livro&store=invalida',undefined,400);
  for (const url of ['javascript:alert(1)','https://amazon.com.br.example.org/dp/123',
    'http://amazon.com.br/dp/123','https://usuario@amazon.com.br/dp/123']) {
   await api(owner,gifts,{url},400);
@@ -65,6 +73,14 @@ test('presentes privados de três participantes e revelação individual', async
   await api(person,group+'/reveal',undefined,400);
  }
  await api(owner,gifts,{remove:guest.gift.id},404);
+ const otherGroup = 'groups/'+(await api(owner,'groups',{name:'Outro grupo'})).id;
+ const otherInvite = (await api(owner,otherGroup)).group.invite;
+ await api(guest,'join',{invite:otherInvite});
+ assert.deepEqual((await api(guest,otherGroup)).gifts,[]);
+ await api(guest,otherGroup+'/gifts',{url:guest.url,title:'Outro presente'});
+ await api(guest,otherGroup+'/leave',{});
+ await api(guest,'join',{invite:otherInvite});
+ assert.deepEqual((await api(guest,otherGroup)).gifts,[]);
  function checkPrivacy(response,allowed) {
   for (const other of people.filter(p=>p!==allowed)) {
    assert.ok(!JSON.stringify(response).includes(other.url));
