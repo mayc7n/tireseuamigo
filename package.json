@@ -12,7 +12,6 @@
   },
   "dependencies": {
     "@libsql/client": "^0.18.0",
-    "jose": "^6.3.1",
     "openid-client": "^6.9.1"
   }
 }
