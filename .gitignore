@@ -30,7 +30,7 @@ secrets/
 *.local
 *.zip
 
-# Documentação privada
+# DocumentaÃ§Ã£o privada
 *.md
 *.docx
 *.pdf
@@ -59,3 +59,39 @@ playwright-report/
 screenshots/
 .DS_Store
 Thumbs.db
+*.bundle
+*.patch
+*.diff
+*.tar.gz
+*.7z
+*.rar
+*.har
+*.trace
+*.mdx
+*.MD
+*.markdown
+*.rtf
+*.pptx
+*.xlsx
+*.csv
+*.jsonl
+*.env
+*.env.*
+!.env.example
+secrets*.json
+*.secret
+*.secrets
+*.crt
+*.ovpn
+*.sqlite3
+*.backup
+*.bundle.*
+*.tfstate*
+*.keystore
+.npmrc
+*.local.json
+*.local.*
+*.private.*
+*.prompt.*
+prompt-*.json
+PROMPT-*.json
